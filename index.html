@@ -183,14 +183,14 @@
 
     <script type="module">
         import { collection, addDoc, query, orderBy, limit, startAfter, getDocs, deleteDoc, doc, serverTimestamp, updateDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-lite.js";
-        import { db, collectionName, loadStorage, fetchPatiently, readCache, writeCache, toPlainSong } from "./firebase-client.js";
+        import { db, collectionName, loadStorage, fetchPatiently, readCache, writeCache, toPlainSong, isPublicSong } from "./firebase-client.js";
 
         let globalSongs = [];
         let lastVisibleDoc = null; // 서버에서 다음 5개를 가져오기 위한 '책갈피' 역할
         let isFetching = false;
         let currentSortField = 'creationDate';
         let currentSortDirection = 'desc';
-        const FETCH_LIMIT = 5; // 무조건 서버에서 5개만 가져옴
+        const FETCH_LIMIT = 5; // 한 번에 화면에 채우는 최소 곡 수
         const ADMIN_PASSWORD = "1257";
 
         document.getElementById('dateInput').value = new Date().toISOString().split('T')[0];
@@ -329,27 +329,51 @@
                 armSlowLoadTimer(myToken, nextPromptDelay);
             }
 
-            // DB 전체가 아니라, 정렬 기준에 맞춰서 딱 5개만 달라고 서버에 요청!
-            const q = query(collection(db, collectionName), orderBy(sortField, sortDirection), limit(FETCH_LIMIT));
-            const snapshot = await fetchPatiently(async () => {
-                const snap = await getDocs(q);
-                return snap.empty ? null : snap;
+            // DB 전체가 아니라, 정렬 기준에 맞춰서 5개씩만 서버에 요청!
+            const page = await fetchPatiently(async () => {
+                const result = await fetchVisiblePage(sortField, sortDirection, null);
+                return result.lastDoc ? result : null; // 서버에서 문서를 하나도 못 받았으면 아직 못 불러온 것으로 보고 재시도
             }, () => myToken === loadToken);
 
-            if (!snapshot || myToken !== loadToken) return; // 취소되었거나 새 요청으로 대체됨
+            if (!page || myToken !== loadToken) return; // 취소되었거나 새 요청으로 대체됨
 
             hideSlowLoadModal();
-            const songs = snapshot.docs.map(toPlainSong);
-            writeCache(cacheKey, songs);
-            renderSongs(songs);
-            lastVisibleDoc = snapshot.docs[snapshot.docs.length - 1]; // 5번째 문서에 책갈피 꽂기
+            writeCache(cacheKey, page.songs);
+            renderSongs(page.songs);
+            if (page.songs.length === 0) {
+                listDiv.innerHTML = '<p class="text-center text-gray-400 py-4">등록된 곡이 없습니다.</p>';
+            }
+            lastVisibleDoc = page.lastDoc; // 마지막으로 받은 문서에 책갈피 꽂기
 
-            // 5개를 꽉 채워서 가져왔다면, 다음 곡이 더 있을 확률이 높으므로 버튼 생성
-            if (snapshot.docs.length === FETCH_LIMIT) {
+            // 다음 곡이 더 있을 수 있으면 버튼 생성
+            if (page.hasMore) {
                 renderMoreButton(sortField, sortDirection);
             } else {
                 setSyncNotice('');
             }
+        }
+
+        // 성가대 연습앱 전용곡(type: "성가대 커버")은 목록에서 제외한다(firebase-client.js 의 isPublicSong 참고).
+        // 서버 쿼리에서 거르려면 Firestore 복합 색인이 필요하므로, 5개씩 받아서 화면에 보낼 곡만 남기고,
+        // 느린 망에서 요청 횟수가 늘지 않도록 한 번에 10개씩 받고, 그래도 5곡이 안 되면 이어서 더 받는다.
+        const RAW_BATCH = FETCH_LIMIT * 2;
+        const MAX_PAGE_ROUNDS = 4;
+        async function fetchVisiblePage(sortField, sortDirection, cursor) {
+            const songs = [];
+            let lastDoc = cursor;
+            let hasMore = true;
+            let rounds = 0;
+            while (songs.length < FETCH_LIMIT && hasMore && rounds < MAX_PAGE_ROUNDS) {
+                const constraints = [orderBy(sortField, sortDirection)];
+                if (lastDoc) constraints.push(startAfter(lastDoc));
+                constraints.push(limit(RAW_BATCH));
+                const snap = await getDocs(query(collection(db, collectionName), ...constraints));
+                rounds++;
+                if (!snap.empty) lastDoc = snap.docs[snap.docs.length - 1];
+                songs.push(...snap.docs.map(toPlainSong).filter(isPublicSong));
+                hasMore = snap.docs.length === RAW_BATCH;
+            }
+            return { songs, lastDoc, hasMore };
         }
 
         document.getElementById('slowLoadWaitBtn').addEventListener('click', () => {
@@ -367,7 +391,7 @@
             const moreBtnContainer = document.getElementById('moreBtnContainer');
             moreBtnContainer.innerHTML = `
                 <button id="loadMoreBtn" class="w-full bg-gray-50 hover:bg-gray-100 border border-gray-200 text-gray-600 font-bold py-3 rounded-xl transition shadow-sm text-sm flex items-center justify-center gap-2">
-                    <span>다음 5곡 더 보기 🔽</span>
+                    <span>곡 더 보기 🔽</span>
                 </button>
             `;
             document.getElementById('loadMoreBtn').addEventListener('click', () => {
@@ -375,7 +399,7 @@
             });
         }
 
-        // ★ 책갈피 이후부터 5개 가져오기 ★
+        // ★ 책갈피 이후부터 이어서 가져오기 ★
         async function loadMoreSongs(sortField, sortDirection) {
             if (isFetching || !lastVisibleDoc) return;
             isFetching = true;
@@ -384,20 +408,16 @@
             loadMoreBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 불러오는 중...';
 
             try {
-                // 아까 꽂아둔 책갈피(startAfter) 다음부터 5개만 가져오기
-                const q = query(collection(db, collectionName), orderBy(sortField, sortDirection), startAfter(lastVisibleDoc), limit(FETCH_LIMIT));
-                const snapshot = await getDocs(q);
+                // 아까 꽂아둔 책갈피(startAfter) 다음부터 이어서 가져오기
+                const page = await fetchVisiblePage(sortField, sortDirection, lastVisibleDoc);
+                lastVisibleDoc = page.lastDoc; // 책갈피 업데이트
+                page.songs.forEach((song) => {
+                    globalSongs.push(song);
+                    const { id, ...data } = song;
+                    appendSongToDOM(id, data);
+                });
 
-                if (!snapshot.empty) {
-                    lastVisibleDoc = snapshot.docs[snapshot.docs.length - 1]; // 책갈피 업데이트
-                    snapshot.docs.map(toPlainSong).forEach((song) => {
-                        globalSongs.push(song);
-                        const { id, ...data } = song;
-                        appendSongToDOM(id, data);
-                    });
-                }
-
-                if (snapshot.docs.length === FETCH_LIMIT) {
+                if (page.hasMore) {
                     renderMoreButton(sortField, sortDirection);
                 } else {
                     document.getElementById('moreBtnContainer').innerHTML = '<p class="text-center text-xs text-gray-400 mt-4">모든 곡을 불러왔습니다. 🎉</p>';

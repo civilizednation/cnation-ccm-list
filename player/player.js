@@ -1,5 +1,5 @@
 import { collection, getDocs } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-lite.js";
-import { db, collectionName, fetchPatiently, readCache, writeCache, toPlainSong } from "../firebase-client.js";
+import { db, collectionName, fetchPatiently, readCache, writeCache, toPlainSong, isPublicSong } from "../firebase-client.js";
 
 const SORT_LABELS = { new: "최신순", old: "오래된순", shuffle: "랜덤" };
 const STORAGE_KEY_SORT = "ccmPlayer.sortMode";
@@ -525,7 +525,8 @@ async function loadSongs() {
   if (!snapshot || myToken !== loadToken) return; // 취소되었거나 새 요청으로 대체됨
 
   hideStandbyRetryPrompt();
-  const songs = snapshot.docs.map(toPlainSong);
+  // 성가대 연습앱 전용곡(type: "성가대 커버")은 감상 목록에서 제외
+  const songs = snapshot.docs.map(toPlainSong).filter(isPublicSong);
   writeCache(SONGS_CACHE_KEY, songs);
   applySongs(songs);
 }

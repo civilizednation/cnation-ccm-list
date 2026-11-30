@@ -95,16 +95,27 @@ export function fetchPatiently(makeRequest, isActive) {
     });
 }
 
+// ★ 성가대 연습앱 전용 곡 제외 ★
+// 성가대 연습앱(cnation-msyh-sgd)에서 "음원 파일 직접 추가"로 올린 전용 커버곡이 예전에는 이 컬렉션에 함께
+// 저장됐다(지금은 성가대 앱의 museok-choir-covers 컬렉션에 따로 저장됨). 이미 들어와 있는 곡들은
+// type: "성가대 커버" 로 구분되므로, 관리앱과 플레이어의 모든 목록에서 숨긴다.
+// (문서는 성가대 앱이 아직 참조하고 있을 수 있어 삭제하지 않고 화면에서만 제외한다.)
+export const EXCLUDED_SONG_TYPES = ["성가대 커버"];
+export function isPublicSong(song) {
+    return !EXCLUDED_SONG_TYPES.includes(song?.type);
+}
+
 // ★ 마지막으로 받은 목록을 기기에 저장해두고, 다음에 열 때 서버 응답 전에 바로 보여주기 ★
 // 브라우저 저장소가 막혀 있어도(사생활 보호 모드 등) 앱은 정상 동작해야 하므로 모든 접근을 try/catch 로 감싼다.
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2; // 2: 성가대 전용곡이 섞여 있을 수 있는 예전 저장 목록을 버리기 위해 올림
 export function readCache(key) {
     try {
         const raw = localStorage.getItem(key);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (parsed?.v !== CACHE_VERSION || !Array.isArray(parsed.songs) || parsed.songs.length === 0) return null;
-        return parsed.songs;
+        const songs = parsed.songs.filter(isPublicSong);
+        return songs.length ? songs : null;
     } catch { return null; }
 }
 export function writeCache(key, songs) {
