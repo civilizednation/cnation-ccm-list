@@ -105,6 +105,13 @@ let corsSupported = false;
 let corsProbed = false;
 let audioCtx = null;
 let analyser = null;
+// 분석(이퀄라이저)용으로 별도의 "그림자" <audio>를 하나 더 둔다.
+// 이유: Web Audio의 createMediaElementSource로 한 번 붙잡힌 <audio>는 그 뒤로
+// AudioContext를 거쳐야만 소리가 나는데, 화면이 꺼지면(iOS) OS가 AudioContext를
+// 정지시켜서 실제 재생 소리까지 함께 끊긴다. 반면 평범한 <audio> 자체 재생은
+// 화면이 꺼져도 계속되므로, 실제 재생(els.audio)은 절대로 Web Audio 그래프에
+// 묶지 않고 분석 전용 오디오를 무음으로 따로 재생해 이퀄라이저 데이터만 뽑는다.
+let shadowAudio = null;
 
 function probeCorsSupport(sampleUrl) {
   if (corsProbed || !sampleUrl) return;
@@ -121,15 +128,37 @@ function ensureAudioGraph() {
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new Ctx();
-    const source = audioCtx.createMediaElementSource(els.audio);
+    shadowAudio = new Audio();
+    shadowAudio.crossOrigin = "anonymous";
+    shadowAudio.muted = true;
+    shadowAudio.preload = "auto";
+    const source = audioCtx.createMediaElementSource(shadowAudio);
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
     source.connect(analyser);
-    analyser.connect(audioCtx.destination);
+    // 그래프가 실제로 "살아서" 데이터를 흘려보내도록 destination까지는 연결하되,
+    // gain 0으로 묶어서 들리지는 않게 한다 (shadowAudio 자체도 muted라 이중 안전장치).
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    analyser.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    syncShadowAudio();
   } catch (e) {
     console.warn("오디오 분석 그래프 연결 실패, CSS 애니메이션으로 대체:", e);
     audioCtx = null;
     analyser = null;
+    shadowAudio = null;
+  }
+}
+
+function syncShadowAudio() {
+  if (!shadowAudio) return;
+  if (shadowAudio.src !== els.audio.src) {
+    shadowAudio.src = els.audio.src;
+  }
+  if (!document.hidden && !els.audio.paused) {
+    shadowAudio.currentTime = els.audio.currentTime;
+    shadowAudio.play().catch(() => {});
   }
 }
 
@@ -247,12 +276,9 @@ function playAtQueuePos(pos, autoplay = true) {
   const dateStr = song.creationDate ? song.creationDate.split("-").join(". ") + "." : "";
   els.npSub.textContent = [song.creator, dateStr].filter(Boolean).join(" · ");
 
-  // CORS가 지원되는 걸로 확인된 세션에서만 crossOrigin을 걸어 실제 음향 분석을 시도한다
-  // (미확인/미지원 상태에서 걸면 로드 자체가 실패할 수 있어 재생을 우선한다).
-  if (corsSupported) {
-    els.audio.crossOrigin = "anonymous";
-  }
   els.audio.src = song.mp3Url || "";
+  syncShadowAudio();
+  updateMediaSessionMetadata(song);
   setScreenState("playing");
   if (autoplay) play();
   if (libraryOpen) renderLibrary();
@@ -350,6 +376,15 @@ els.audio.addEventListener("timeupdate", () => {
   els.progressFill.style.width = duration ? `${(currentTime / duration) * 100}%` : "0%";
   els.timeCur.textContent = formatTime(currentTime);
   els.timeDur.textContent = formatTime(duration);
+  // 분석용 그림자 audio가 실제 재생 위치와 조금씩 어긋날 수 있어 주기적으로 맞춰준다.
+  if (shadowAudio && !shadowAudio.paused && Math.abs(shadowAudio.currentTime - currentTime) > 0.35) {
+    shadowAudio.currentTime = currentTime;
+  }
+  if ("mediaSession" in navigator && Number.isFinite(duration) && duration > 0) {
+    try {
+      navigator.mediaSession.setPositionState({ duration, position: Math.min(currentTime, duration), playbackRate: els.audio.playbackRate });
+    } catch { /* 일부 브라우저는 setPositionState 미지원 - 무시 */ }
+  }
 });
 
 // ---- 진행바 탐색(seek): 클릭은 즉시 이동, 드래그는 놓을 때 한 번만 실제로 이동 ----
@@ -381,7 +416,11 @@ function commitSeek(e) {
   isSeeking = false;
   els.progressHit.classList.remove("is-seeking");
   const duration = els.audio.duration;
-  if (Number.isFinite(duration)) els.audio.currentTime = fractionFromPointer(e) * duration;
+  if (Number.isFinite(duration)) {
+    const t = fractionFromPointer(e) * duration;
+    els.audio.currentTime = t;
+    if (shadowAudio) shadowAudio.currentTime = t;
+  }
 }
 els.progressHit.addEventListener("pointerup", commitSeek);
 els.progressHit.addEventListener("pointercancel", () => {
@@ -421,8 +460,52 @@ els.audio.addEventListener("ended", () => {
     next();
   }
 });
-els.audio.addEventListener("play", () => { updatePlayIcon(); updateEqualizer(); });
-els.audio.addEventListener("pause", () => { updatePlayIcon(); updateEqualizer(); });
+els.audio.addEventListener("play", () => {
+  updatePlayIcon();
+  updateEqualizer();
+  syncShadowAudio();
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+});
+els.audio.addEventListener("pause", () => {
+  updatePlayIcon();
+  updateEqualizer();
+  if (shadowAudio) shadowAudio.pause();
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+});
+
+// 화면이 꺼지거나 앱이 백그라운드로 가도 실제 재생(els.audio)은 평범한 <audio> 그대로라
+// 끊기지 않는다. 분석용 그림자 audio만 배터리/네트워크 절약을 위해 숨겨졌을 때 멈췄다가,
+// 다시 보이면 재생 위치를 맞춰 이어 붙인다.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (shadowAudio) shadowAudio.pause();
+  } else {
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    syncShadowAudio();
+  }
+});
+
+// ---- Media Session API: 잠금화면/제어센터에 곡 정보와 재생 컨트롤을 노출 ----
+function updateMediaSessionMetadata(song) {
+  if (!("mediaSession" in navigator)) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: song.title || "cnation CCM",
+    artist: song.creator || "cnation",
+    album: "cnation CCM",
+    artwork: song.imageUrl ? [{ src: song.imageUrl, sizes: "512x512", type: "image/jpeg" }] : []
+  });
+}
+if ("mediaSession" in navigator) {
+  navigator.mediaSession.setActionHandler("play", () => play());
+  navigator.mediaSession.setActionHandler("pause", () => pause());
+  navigator.mediaSession.setActionHandler("previoustrack", () => prev());
+  navigator.mediaSession.setActionHandler("nexttrack", () => next());
+  navigator.mediaSession.setActionHandler("seekto", (details) => {
+    if (details.seekTime == null || !Number.isFinite(els.audio.duration)) return;
+    els.audio.currentTime = details.seekTime;
+    if (shadowAudio) shadowAudio.currentTime = details.seekTime;
+  });
+}
 
 els.btnPrev.addEventListener("click", () => { playClick(); prev(); });
 els.btnNext.addEventListener("click", () => { playClick(); next(); });
